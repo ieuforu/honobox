@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ieuforu/honobox/inspector/internal/trace"
 )
@@ -226,5 +227,74 @@ func TestMissingKeyDoesNotCallAProvider(t *testing.T) {
 	app.ServeHTTP(w, post("/v1/chat/completions", `{"model":"test","messages":[{}]}`))
 	if w.Code != 503 {
 		t.Fatalf("missing-key response: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestResponseCaptureRedactsSplitChunkSecretsAndPreservesValidUTF8AtTruncation(t *testing.T) {
+	secret := "sk-live-split-secret-987654"
+	p := &recorder{start: time.Now(), secret: secret}
+	payload := `data: {"error":{"message":"Invalid key ` + secret + ` for 你好🚀"}}` + "\n\n"
+	for _, b := range []byte(payload) {
+		p.feed([]byte{b})
+		if !utf8.ValidString(p.item.Response) {
+			t.Fatalf("invalid intermediate UTF-8 in captured response: %q", p.item.Response)
+		}
+	}
+	if strings.Contains(p.item.Response, secret) || !strings.Contains(p.item.Response, "[redacted]") {
+		t.Fatalf("split-chunk secret was not redacted: %q", p.item.Response)
+	}
+
+	// Secret and multi-byte UTF-8 straddling captureLimit
+	limitRecorder := &recorder{start: time.Now(), secret: secret}
+	prefix := strings.Repeat("a", captureLimit-6)
+	limitRecorder.appendResponse([]byte(prefix + secret[:8]))
+	limitRecorder.appendResponse([]byte(secret[8:]))
+	if strings.Contains(limitRecorder.item.Response, "sk-live") || len(limitRecorder.item.Response) > captureLimit {
+		t.Fatalf("secret leaked at captureLimit boundary: len=%d tail=%q", len(limitRecorder.item.Response), limitRecorder.item.Response[len(limitRecorder.item.Response)-20:])
+	}
+
+	utf8Recorder := &recorder{start: time.Now()}
+	utf8Prefix := strings.Repeat("b", captureLimit-2)
+	utf8Recorder.appendResponse([]byte(utf8Prefix + "你好"))
+	if !utf8Recorder.item.Truncated || !utf8.ValidString(utf8Recorder.item.Response) || len(utf8Recorder.item.Response) > captureLimit {
+		t.Fatalf("truncated UTF-8 corrupted: valid=%v len=%d", utf8.ValidString(utf8Recorder.item.Response), len(utf8Recorder.item.Response))
+	}
+	encoded, err := json.Marshal(utf8Recorder.item)
+	if err != nil || strings.Contains(string(encoded), "\ufffd") {
+		t.Fatalf("marshaled trace contained replacement char: err=%v", err)
+	}
+}
+
+func TestSSEObserverOrdersFinishReasonAfterOutputAndFlushesCleanEOF(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"},\"finish_reason\":\"\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]")
+	}))
+	defer upstream.Close()
+
+	app, store := testServer(t, Config{APIKey: "test-key", UpstreamURL: upstream.URL})
+	w := httptest.NewRecorder()
+	app.ServeHTTP(w, post("/v1/chat/completions", `{"model":"test","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+
+	item, err := store.Get(context.Background(), w.Header().Get("X-Honobox-Trace-Id"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Status != "completed" {
+		t.Fatalf("expected completed trace when [DONE] arrives at EOF, got %s (%s)", item.Status, item.Error)
+	}
+
+	var kinds []string
+	for _, ev := range item.Events {
+		kinds = append(kinds, ev.Kind)
+		if ev.Kind == "finish_reason" && ev.Data == "" {
+			t.Fatal("empty finish_reason should not emit a timeline event")
+		}
+	}
+	want := "received,upstream_headers,first_output,chunk,chunk,finish_reason,done,completed"
+	if got := strings.Join(kinds, ","); got != want {
+		t.Fatalf("unexpected event order: got %s, want %s", got, want)
 	}
 }

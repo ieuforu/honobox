@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ieuforu/honobox/inspector/internal/trace"
 )
@@ -23,6 +24,8 @@ type recorder struct {
 	start           time.Time
 	lastSave        time.Time
 	store           *trace.Store
+	rawResponse     []byte
+	responseCapped  bool
 	pending         string
 	data            []string
 	done            bool
@@ -40,13 +43,55 @@ func (p *recorder) clean(text string) string {
 	return text
 }
 
+func trimIncompleteUTF8(s string) string {
+	for i := 1; i <= 3 && i <= len(s); i++ {
+		b := s[len(s)-i]
+		if b < utf8.RuneSelf {
+			return s
+		}
+		if utf8.RuneStart(b) {
+			if !utf8.FullRuneInString(s[len(s)-i:]) {
+				return s[:len(s)-i]
+			}
+			return s
+		}
+	}
+	return s
+}
+
+func (p *recorder) appendResponse(chunk []byte) {
+	maxRaw := captureLimit + len(p.secret)
+	if !p.responseCapped {
+		room := maxRaw - len(p.rawResponse)
+		if len(chunk) > room {
+			p.rawResponse = append(p.rawResponse, chunk[:room]...)
+			p.responseCapped = true
+			p.item.Truncated = true
+		} else {
+			p.rawResponse = append(p.rawResponse, chunk...)
+		}
+	} else {
+		p.item.Truncated = true
+	}
+	cleaned := p.clean(string(p.rawResponse))
+	if len(cleaned) > captureLimit {
+		p.item.Truncated = true
+		cleaned = cleaned[:captureLimit]
+	}
+	p.item.Response = trimIncompleteUTF8(cleaned)
+}
+
 func (p *recorder) event(kind, data string) {
+	p.eventAt(kind, data, time.Since(p.start).Milliseconds())
+}
+
+func (p *recorder) eventAt(kind, data string, ms int64) {
 	if len(p.item.Events) >= 300 || p.eventBytes+len(data) > captureLimit {
 		p.item.Truncated = true
 		return
 	}
 	p.eventBytes += len(data)
-	p.item.Events = append(p.item.Events, trace.Event{Kind: kind, MS: time.Since(p.start).Milliseconds(), Data: p.clean(data)})
+	p.item.Events = append(p.item.Events, trace.Event{Kind: kind, MS: ms, Data: p.clean(data)})
 }
 
 func (p *recorder) save() error {
@@ -58,18 +103,7 @@ func (p *recorder) save() error {
 }
 
 func (p *recorder) feed(chunk []byte) {
-	if len(p.item.Response) < captureLimit {
-		room := captureLimit - len(p.item.Response)
-		if len(chunk) > room {
-			p.item.Truncated = true
-			chunkForCapture := chunk[:room]
-			p.item.Response += p.clean(string(chunkForCapture))
-		} else {
-			p.item.Response += p.clean(string(chunk))
-		}
-	} else {
-		p.item.Truncated = true
-	}
+	p.appendResponse(chunk)
 	if p.observerStopped {
 		return
 	}
@@ -105,6 +139,30 @@ func (p *recorder) feed(chunk []byte) {
 	}
 }
 
+func (p *recorder) finishStream() {
+	if p.observerStopped {
+		return
+	}
+	if p.pending != "" {
+		line := strings.TrimSuffix(p.pending, "\r")
+		p.pending = ""
+		if strings.HasPrefix(line, "data:") {
+			p.dataBytes += len(line)
+			if p.dataBytes > captureLimit {
+				p.item.Truncated, p.observerStopped = true, true
+				p.data = nil
+				return
+			}
+			p.data = append(p.data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		}
+	}
+	if len(p.data) > 0 {
+		p.observe(strings.Join(p.data, "\n"))
+		p.data = nil
+		p.dataBytes = 0
+	}
+}
+
 func (p *recorder) observe(data string) {
 	if data == "[DONE]" {
 		p.done = true
@@ -125,32 +183,38 @@ func (p *recorder) observe(data string) {
 		p.event("unparsed", data)
 		return
 	}
-	if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+	trimmedError := bytes.TrimSpace(chunk.Error)
+	if len(trimmedError) > 0 && !bytes.Equal(trimmedError, []byte("null")) {
 		p.streamError = true
-		p.item.Error = p.clean(string(chunk.Error))
-		p.event("provider_error", string(chunk.Error))
+		p.item.Error = p.clean(string(trimmedError))
+		p.event("provider_error", string(trimmedError))
 		return
 	}
 	kind, meaningful := "chunk", false
+	var finishReasons []string
 	for _, choice := range chunk.Choices {
-		if len(choice.Delta.ToolCalls) > 0 && string(choice.Delta.ToolCalls) != "null" && string(choice.Delta.ToolCalls) != "[]" {
+		trimmedTools := bytes.TrimSpace(choice.Delta.ToolCalls)
+		if len(trimmedTools) > 0 && !bytes.Equal(trimmedTools, []byte("null")) && !bytes.Equal(trimmedTools, []byte("[]")) {
 			kind = "tool_delta"
 			meaningful = true
 		}
 		if choice.Delta.Content != "" {
 			meaningful = true
 		}
-		if choice.FinishReason != nil {
-			p.event("finish_reason", *choice.FinishReason)
+		if choice.FinishReason != nil && *choice.FinishReason != "" {
+			finishReasons = append(finishReasons, *choice.FinishReason)
 		}
 	}
 	if meaningful {
 		if p.item.FirstOutputMS == nil {
 			ms := time.Since(p.start).Milliseconds()
 			p.item.FirstOutputMS = &ms
-			p.event("first_output", "First content or tool-call delta")
+			p.eventAt("first_output", "First content or tool-call delta", ms)
 		}
 		p.event(kind, data)
+	}
+	for _, reason := range finishReasons {
+		p.event("finish_reason", reason)
 	}
 }
 
@@ -277,13 +341,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, scenario string
 			if isStream {
 				p.feed(buffer[:n])
 			} else {
-				room := captureLimit - len(p.item.Response)
-				if room > 0 {
-					p.item.Response += p.clean(string(buffer[:min(n, room)]))
-				}
-				if n > room {
-					p.item.Truncated = true
-				}
+				p.appendResponse(buffer[:n])
 			}
 			if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
 				readErr = writeErr
@@ -307,6 +365,9 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, scenario string
 			}
 			break
 		}
+	}
+	if isStream && readErr == nil && r.Context().Err() == nil && ctx.Err() == nil {
+		p.finishStream()
 	}
 	p.item.Status = "completed"
 	switch {

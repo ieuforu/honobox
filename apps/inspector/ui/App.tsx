@@ -653,8 +653,8 @@ export default function App() {
                             </div>
                           </div>
                         )}
-                        {output.tools.map((tool) => (
-                          <div className="output-card" key={tool.id || tool.name}>
+                        {output.tools.map((tool, index) => (
+                          <div className="output-card" key={tool.id || `${tool.name}-${index}`}>
                             <div className="card-heading">
                               <Braces size={15} />
                               <strong>{tool.name || 'Tool call'}</strong>

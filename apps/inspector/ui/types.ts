@@ -27,15 +27,28 @@ export function assembleOutput(events: TraceEvent[] = []) {
     if (event.kind !== 'tool_delta' && event.kind !== 'chunk') continue
     try {
       const chunk = JSON.parse(event.data ?? '{}')
-      for (const choice of chunk.choices ?? []) {
-        if ((choice.index ?? 0) !== 0) continue
-        text += choice.delta?.content ?? ''
-        for (const call of choice.delta?.tool_calls ?? []) {
-          const item = tools.get(call.index) ?? { name: '', arguments: '', id: '' }
-          item.name += call.function?.name ?? ''
-          item.arguments += call.function?.arguments ?? ''
-          if (call.id) item.id = call.id
-          tools.set(call.index, item)
+      if (!Array.isArray(chunk?.choices)) continue
+      for (const choice of chunk.choices) {
+        if (!choice || typeof choice !== 'object' || (choice.index ?? 0) !== 0) continue
+        if (typeof choice.delta?.content === 'string') {
+          text += choice.delta.content
+        }
+        if (!Array.isArray(choice.delta?.tool_calls)) continue
+        for (const call of choice.delta.tool_calls) {
+          if (!call || typeof call !== 'object') continue
+          const callIndex =
+            typeof call.index === 'number' && Number.isInteger(call.index) && call.index >= 0
+              ? call.index
+              : 0
+          const item = tools.get(callIndex) ?? { name: '', arguments: '', id: '' }
+          if (typeof call.function?.name === 'string') {
+            item.name += call.function.name
+          }
+          if (typeof call.function?.arguments === 'string') {
+            item.arguments += call.function.arguments
+          }
+          if (typeof call.id === 'string' && call.id) item.id = call.id
+          tools.set(callIndex, item)
         }
       }
     } catch {
