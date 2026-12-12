@@ -134,4 +134,150 @@ describe('Provider security & streaming usage', () => {
       total_tokens: 35,
     })
   })
+
+  it('reassembles multi-line SSE data frames and multi-byte UTF-8 across 1-byte chunks and cancels unread streams on early exit', async () => {
+    const wire = [
+      'data: {"id":"chunk-utf8","object":"chat.completion.chunk","created":1,"model":"m","choices":',
+      'data: [{"index":0,"delta":{"content":"你好🚀"},"finish_reason":null}]}',
+      '',
+      'data: {"id":"chunk-utf8","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"tail"},"finish_reason":"stop"}]}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\r\n')
+    const encoded = new TextEncoder().encode(wire)
+    let cancelled = false
+
+    const byteStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of encoded) {
+          controller.enqueue(new Uint8Array([byte]))
+        }
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(byteStream, { headers: { 'Content-Type': 'text/event-stream' } }),
+        ),
+    )
+
+    const provider = new OpenAIProvider({
+      id: 'm',
+      name: 'M',
+      provider: 'openai',
+      baseUrl: 'https://provider.test/v1',
+      apiKey: 'sk-openai-secret',
+      enabled: true,
+    })
+
+    const received: string[] = []
+    for await (const chunk of provider.chatCompletionStream({
+      model: 'm',
+      messages: [{ role: 'user', content: 'hi' }],
+    })) {
+      received.push(chunk.choices[0]?.delta.content ?? '')
+      break
+    }
+
+    expect(received).toEqual(['你好🚀'])
+    expect(cancelled).toBe(true)
+  })
+
+  it('surfaces in-stream SSE errors as ProviderRequestError and redacts provider API keys', async () => {
+    const openaiSecret = 'sk-live-openai-secret-999'
+    const anthropicSecret = 'sk-ant-secret-888'
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(`Incorrect API key provided: ${openaiSecret}`, { status: 401 }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            `data: {"error":{"message":"Upstream overloaded for ${openaiSecret}","code":503}}\n\n`,
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            [
+              'event: error',
+              `data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded key ${anthropicSecret}"}}`,
+              '',
+            ].join('\n'),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          ),
+        ),
+    )
+
+    const openai = new OpenAIProvider({
+      id: 'gpt-4o',
+      name: 'GPT-4o',
+      provider: 'openai',
+      baseUrl: 'https://provider.test/v1',
+      apiKey: openaiSecret,
+      enabled: true,
+    })
+
+    await expect(
+      openai.chatCompletion({
+        model: 'gpt-4o',
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    ).rejects.toSatisfy((err: Error) => {
+      return !err.message.includes(openaiSecret) && err.message.includes('[redacted]')
+    })
+
+    await expect(async () => {
+      for await (const _chunk of openai.chatCompletionStream({
+        model: 'gpt-4o',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        // consume
+      }
+    }).rejects.toSatisfy((err: any) => {
+      return (
+        err.name === 'ProviderRequestError' &&
+        err.retryable === true &&
+        err.status === 503 &&
+        !err.message.includes(openaiSecret) &&
+        err.message.includes('[redacted]')
+      )
+    })
+
+    const anthropic = new AnthropicProvider({
+      id: 'claude',
+      name: 'Claude',
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: anthropicSecret,
+      enabled: true,
+    })
+
+    await expect(async () => {
+      for await (const _chunk of anthropic.chatCompletionStream({
+        model: 'claude',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        // consume
+      }
+    }).rejects.toSatisfy((err: any) => {
+      return (
+        err.name === 'ProviderRequestError' &&
+        err.retryable === true &&
+        err.status === 529 &&
+        !err.message.includes(anthropicSecret) &&
+        err.message.includes('[redacted]')
+      )
+    })
+  })
 })

@@ -212,6 +212,30 @@ describe('control-plane route security', () => {
     onSpy.mockRestore()
   })
 
+  it('cleans up eventBus listeners when Request.signal aborts before reader consumption', async () => {
+    const originalOn = eventBus.on.bind(eventBus)
+    let activeSubs = 0
+    const onSpy = vi.spyOn(eventBus, 'on').mockImplementation((event, handler) => {
+      activeSubs += 1
+      const unsub = originalOn(event, handler)
+      return () => {
+        activeSubs -= 1
+        unsub()
+      }
+    })
+
+    const controller = new AbortController()
+    const res = await app.request('/api/events', { signal: controller.signal })
+    expect(res.status).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(activeSubs).toBe(2)
+
+    controller.abort()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(activeSubs).toBe(0)
+    onSpy.mockRestore()
+  })
+
   it('omits raw internal error messages from 500 responses in production', async () => {
     gatewayApp.get('/__test_boom', () => {
       throw new Error('sensitive db connection string password=secret')

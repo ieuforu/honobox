@@ -476,4 +476,217 @@ describe('chat routes', () => {
     expect(body).toContain('stream interrupted')
     expect(fallback.chatCompletionStream).not.toHaveBeenCalled()
   })
+
+  it('propagates Request.signal abort into streamSSE without calling upstream or deadlocking unread streams', async () => {
+    const preAborted = new AbortController()
+    preAborted.abort()
+
+    await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: preAborted.signal,
+      body: JSON.stringify({
+        model: 'test-model',
+        stream: true,
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    expect(mocks.createProvider).not.toHaveBeenCalled()
+    expect(mocks.addRequestLog).toHaveBeenLastCalledWith(
+      expect.objectContaining({ statusCode: 499, error: 'Downstream client disconnected' }),
+    )
+
+    // Mid-stream Request.signal abort when downstream never reads/cancels res.body
+    const liveAbort = new AbortController()
+    let upstreamAborted = false
+    mocks.createProvider.mockImplementationOnce(() => ({
+      ...successfulProvider(),
+      chatCompletionStream: vi.fn().mockImplementation(async function* (req: {
+        signal?: AbortSignal
+      }) {
+        req.signal?.addEventListener('abort', () => {
+          upstreamAborted = true
+        })
+        for (let i = 0; i < 5; i++) {
+          if (req.signal?.aborted) {
+            throw new DOMException('aborted', 'AbortError')
+          }
+          yield {
+            id: `chunk-${i}`,
+            object: 'chat.completion.chunk',
+            created: Date.now(),
+            model: 'test-model',
+            choices: [{ index: 0, delta: { content: `part-${i}` }, finish_reason: null }],
+          }
+          await new Promise((resolve) => setTimeout(resolve, 15))
+        }
+      }),
+    }))
+
+    await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: liveAbort.signal,
+      body: JSON.stringify({
+        model: 'test-model',
+        stream: true,
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    liveAbort.abort()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    expect(upstreamAborted).toBe(true)
+    expect(mocks.addRequestLog).toHaveBeenLastCalledWith(
+      expect.objectContaining({ statusCode: 499 }),
+    )
+  })
+
+  it('redacts leaked provider API keys from error responses and request logs', async () => {
+    mocks.createProvider.mockImplementationOnce(() => ({
+      ...successfulProvider(),
+      chatCompletion: vi
+        .fn()
+        .mockRejectedValue(
+          new ProviderRequestError('openai', 401, 'Incorrect API key provided: sk-test'),
+        ),
+    }))
+
+    const res = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'test-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+
+    expect(res.status).toBe(502)
+    const bodyText = await res.text()
+    expect(bodyText).not.toContain('sk-test')
+    expect(bodyText).toContain('[redacted]')
+    expect(mocks.addRequestLog).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        statusCode: 502,
+        error: 'Incorrect API key provided: [redacted]',
+      }),
+    )
+  })
+
+  it('prevents concurrent pre-open stragglers from closing an open circuit or unlocking an active half-open route probe', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+
+    let rejectStragglerAbort!: (err: unknown) => void
+    let resolveStragglerSuccess!: (val: unknown) => void
+    let resolveProbe!: (val: unknown) => void
+
+    const stragglerAbortPromise = new Promise((_, reject) => {
+      rejectStragglerAbort = reject
+    })
+    const stragglerSuccessPromise = new Promise((resolve) => {
+      resolveStragglerSuccess = resolve
+    })
+    const probePromise = new Promise((resolve) => {
+      resolveProbe = resolve
+    })
+
+    // Start 2 pre-open straggler requests while circuit is closed
+    mocks.createProvider
+      .mockImplementationOnce(() => ({
+        ...successfulProvider(),
+        chatCompletion: vi.fn(() => stragglerAbortPromise),
+      }))
+      .mockImplementationOnce(() => ({
+        ...successfulProvider(),
+        chatCompletion: vi.fn(() => stragglerSuccessPromise),
+      }))
+
+    const bodyPayload = JSON.stringify({
+      model: 'race-model',
+      messages: [{ role: 'user', content: 'Hello' }],
+    })
+
+    const inFlightAbort = app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bodyPayload,
+    })
+    const inFlightSuccess = app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bodyPayload,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Three fast failures trip the circuit open
+    for (let i = 0; i < 3; i++) {
+      mocks.createProvider.mockImplementationOnce(() => ({
+        ...successfulProvider(),
+        chatCompletion: vi
+          .fn()
+          .mockRejectedValue(new ProviderRequestError('openai', 503, 'upstream down')),
+      }))
+      const failRes = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: bodyPayload,
+      })
+      expect(failRes.status).toBe(502)
+    }
+    expect(modelCircuitBreaker.getState('race-model')).toBe('open')
+
+    // Pre-open straggler finishes with 200 after circuit opened -> must NOT close circuit
+    resolveStragglerSuccess({
+      id: 'ok-1',
+      object: 'chat.completion',
+      created: Date.now(),
+      model: 'race-model',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    })
+    expect((await inFlightSuccess).status).toBe(200)
+    expect(modelCircuitBreaker.getState('race-model')).toBe('open')
+
+    // Advance past cooldown -> half-open, start single active probe
+    vi.advanceTimersByTime(30_001)
+    expect(modelCircuitBreaker.getState('race-model')).toBe('half-open')
+
+    mocks.createProvider.mockImplementationOnce(() => ({
+      ...successfulProvider(),
+      chatCompletion: vi.fn(() => probePromise),
+    }))
+    const activeProbe = app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bodyPayload,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Pre-open straggler aborts while probe is in flight -> must NOT unlock a second concurrent probe
+    rejectStragglerAbort(new DOMException('client disconnected', 'AbortError'))
+    await inFlightAbort
+
+    const concurrentBlocked = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bodyPayload,
+    })
+    expect(concurrentBlocked.status).toBe(503)
+
+    // Active probe succeeds -> circuit closes
+    resolveProbe({
+      id: 'ok-probe',
+      object: 'chat.completion',
+      created: Date.now(),
+      model: 'race-model',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    })
+    expect((await activeProbe).status).toBe(200)
+    expect(modelCircuitBreaker.getState('race-model')).toBe('closed')
+  })
 })
