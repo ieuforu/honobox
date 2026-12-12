@@ -1,6 +1,8 @@
+import { isIPv4, isIPv6 } from 'node:net'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq } from 'drizzle-orm'
+import { config } from '../config/index.js'
 import { db } from '../db/index.js'
 import { models } from '../db/schema/index.js'
 import { createProvider } from '../providers/index.js'
@@ -9,6 +11,104 @@ import type { Variables } from '../types/index.js'
 import { decryptSecret, encryptSecret } from '../lib/secrets.js'
 
 const modelRoutes = new Hono<{ Variables: Variables }>()
+
+function isPrivateOrReservedIPv4(ip: string): boolean {
+  const parts = ip.split('.').map((part) => Number(part))
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return true
+  }
+  const [a, b] = parts as [number, number, number, number]
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  )
+}
+
+function isPrivateOrReservedIPv6(ip: string): boolean {
+  const normalized = ip.split('%')[0]?.toLowerCase() ?? ''
+  if (!normalized || normalized === '::' || normalized === '::1') {
+    return true
+  }
+
+  if (normalized.startsWith('::ffff:')) {
+    const tail = normalized.slice('::ffff:'.length)
+    if (isIPv4(tail)) {
+      return isPrivateOrReservedIPv4(tail)
+    }
+    const hexParts = tail.split(':')
+    if (hexParts.length === 2) {
+      const high = Number.parseInt(hexParts[0] ?? '', 16)
+      const low = Number.parseInt(hexParts[1] ?? '', 16)
+      if (!Number.isNaN(high) && !Number.isNaN(low)) {
+        const ipv4 = `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`
+        return isPrivateOrReservedIPv4(ipv4)
+      }
+    }
+    return true
+  }
+
+  const firstGroup = normalized.split(':')[0] ?? ''
+  if (firstGroup) {
+    const word = Number.parseInt(firstGroup, 16)
+    if (!Number.isNaN(word)) {
+      if ((word & 0xfe00) === 0xfc00 || (word & 0xffc0) === 0xfe80) {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
+export function isAllowedModelBaseUrl(rawUrl: string, isProd = config.isProd): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false
+  }
+
+  if (!isProd) {
+    return true
+  }
+
+  const host = parsed.hostname
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '')
+    .toLowerCase()
+  if (!host) return false
+
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'metadata' ||
+    host === 'instance-data' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.internal') ||
+    host.endsWith('.local')
+  ) {
+    return false
+  }
+
+  if (isIPv4(host)) {
+    return !isPrivateOrReservedIPv4(host)
+  }
+
+  if (isIPv6(host) || parsed.hostname.startsWith('[')) {
+    return !isPrivateOrReservedIPv6(host)
+  }
+
+  return true
+}
 
 // GET /api/models - List all models
 modelRoutes.get('/', async (c) => {
@@ -31,7 +131,12 @@ const createModelSchema = z.object({
   name: z.string().min(1),
   provider: z.enum(['openai', 'anthropic', 'deepseek']),
   modelId: z.string().min(1),
-  baseUrl: z.string().url(),
+  baseUrl: z
+    .string()
+    .url()
+    .refine((value) => isAllowedModelBaseUrl(value), {
+      message: 'Base URL must use http/https and target a public host in production',
+    }),
   apiKey: z.string().min(1),
   maxTokens: z.number().positive().nullable().default(null),
   fallbackModelId: z.string().min(1).nullable().default(null),
@@ -98,7 +203,12 @@ modelRoutes.post('/:id/toggle', async (c) => {
       .where(eq(models.id, id))
       .returning()
 
-    return c.json(result[0])
+    const updated = result[0]
+    if (!updated) {
+      return c.json({ error: 'Model not found' }, 404)
+    }
+    const { apiKeyEncrypted: _secret, ...safeModel } = updated
+    return c.json({ ...safeModel, apiKey: '••••••••' })
   } catch (err) {
     console.error('Failed to toggle model:', err)
     return c.json({ error: 'Failed to toggle model' }, 500)

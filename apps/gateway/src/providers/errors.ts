@@ -16,7 +16,7 @@ export class ProviderRequestError extends Error {
 }
 
 export function isAbortError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === 'AbortError'
+  return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError'
 }
 
 export function isRetryableProviderError(error: unknown): boolean {

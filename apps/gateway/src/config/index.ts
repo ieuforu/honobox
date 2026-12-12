@@ -3,6 +3,7 @@ import 'dotenv/config'
 export const config = {
   port: parseInt(process.env.PORT || '3000'),
   isDev: process.env.NODE_ENV !== 'production',
+  isProd: process.env.NODE_ENV === 'production',
   logLevel: process.env.LOG_LEVEL || 'info',
   database: {
     host: process.env.DB_HOST || 'localhost',

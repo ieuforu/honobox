@@ -27,6 +27,12 @@ export interface ChatCompletionRequest {
   signal?: AbortSignal
 }
 
+export interface TokenUsage {
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+}
+
 export interface ChatCompletionChunk {
   id: string
   object: 'chat.completion.chunk'
@@ -37,6 +43,7 @@ export interface ChatCompletionChunk {
     delta: { role?: string; content?: string }
     finish_reason: string | null
   }>
+  usage?: Partial<TokenUsage> | null
 }
 
 export interface ChatCompletionResponse {
@@ -49,11 +56,7 @@ export interface ChatCompletionResponse {
     message: ChatMessage
     finish_reason: string
   }>
-  usage: {
-    prompt_tokens: number
-    completion_tokens: number
-    total_tokens: number
-  }
+  usage?: TokenUsage
 }
 
 // API Key Types

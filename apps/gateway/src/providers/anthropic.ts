@@ -27,6 +27,7 @@ export class AnthropicProvider implements ModelProviderInterface {
         messages,
         stream: false,
       }),
+      redirect: 'error',
       signal: req.signal,
     })
 
@@ -40,6 +41,8 @@ export class AnthropicProvider implements ModelProviderInterface {
     }
 
     const data = await response.json()
+    const promptTokens = data.usage?.input_tokens ?? 0
+    const completionTokens = data.usage?.output_tokens ?? 0
 
     // Convert Anthropic response to OpenAI format
     return {
@@ -50,14 +53,14 @@ export class AnthropicProvider implements ModelProviderInterface {
       choices: [
         {
           index: 0,
-          message: { role: 'assistant', content: data.content[0]?.text ?? '' },
+          message: { role: 'assistant', content: data.content?.[0]?.text ?? '' },
           finish_reason: data.stop_reason === 'end_turn' ? 'stop' : data.stop_reason,
         },
       ],
       usage: {
-        prompt_tokens: data.usage.input_tokens,
-        completion_tokens: data.usage.output_tokens,
-        total_tokens: data.usage.input_tokens + data.usage.output_tokens,
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        total_tokens: promptTokens + completionTokens,
       },
     }
   }
@@ -79,6 +82,7 @@ export class AnthropicProvider implements ModelProviderInterface {
         messages,
         stream: true,
       }),
+      redirect: 'error',
       signal: req.signal,
     })
 
@@ -102,7 +106,86 @@ export class AnthropicProvider implements ModelProviderInterface {
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
-    const requestId = `anthropic-${Date.now()}`
+    let requestId = `anthropic-${Date.now()}`
+    let inputTokens = 0
+    let outputTokens = 0
+    let hasUsage = false
+    let emittedStop = false
+
+    const handleLine = (line: string): ChatCompletionChunk | null => {
+      const trimmed = line.trim()
+      if (!trimmed || !trimmed.startsWith('data:')) return null
+      const jsonStr = trimmed.slice(5).trim()
+      if (!jsonStr) return null
+
+      try {
+        const event = JSON.parse(jsonStr)
+
+        if (event.type === 'message_start') {
+          if (typeof event.message?.id === 'string' && event.message.id) {
+            requestId = event.message.id
+          }
+          if (typeof event.message?.usage?.input_tokens === 'number') {
+            inputTokens = event.message.usage.input_tokens
+            hasUsage = true
+          }
+          if (typeof event.message?.usage?.output_tokens === 'number') {
+            outputTokens = event.message.usage.output_tokens
+            hasUsage = true
+          }
+        } else if (event.type === 'message_delta') {
+          if (typeof event.usage?.input_tokens === 'number') {
+            inputTokens = event.usage.input_tokens
+            hasUsage = true
+          }
+          if (typeof event.usage?.output_tokens === 'number') {
+            outputTokens = event.usage.output_tokens
+            hasUsage = true
+          }
+        } else if (event.type === 'content_block_delta') {
+          return {
+            id: requestId,
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: req.model,
+            choices: [
+              {
+                index: 0,
+                delta: { content: event.delta?.text ?? '' },
+                finish_reason: null,
+              },
+            ],
+          }
+        } else if (event.type === 'message_stop') {
+          emittedStop = true
+          return {
+            id: requestId,
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: req.model,
+            choices: [
+              {
+                index: 0,
+                delta: {},
+                finish_reason: 'stop',
+              },
+            ],
+            ...(hasUsage
+              ? {
+                  usage: {
+                    prompt_tokens: inputTokens,
+                    completion_tokens: outputTokens,
+                    total_tokens: inputTokens + outputTokens,
+                  },
+                }
+              : {}),
+          }
+        }
+      } catch {
+        // Skip invalid JSON
+      }
+      return null
+    }
 
     try {
       while (true) {
@@ -114,45 +197,28 @@ export class AnthropicProvider implements ModelProviderInterface {
         buffer = lines.pop() ?? ''
 
         for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed || !trimmed.startsWith('data:')) continue
-          const jsonStr = trimmed.slice(5).trim()
+          const chunk = handleLine(line)
+          if (chunk) yield chunk
+        }
+      }
 
-          try {
-            const event = JSON.parse(jsonStr)
+      if (buffer.trim()) {
+        const chunk = handleLine(buffer)
+        if (chunk) yield chunk
+      }
 
-            if (event.type === 'content_block_delta') {
-              yield {
-                id: requestId,
-                object: 'chat.completion.chunk',
-                created: Math.floor(Date.now() / 1000),
-                model: req.model,
-                choices: [
-                  {
-                    index: 0,
-                    delta: { content: event.delta?.text ?? '' },
-                    finish_reason: null,
-                  },
-                ],
-              }
-            } else if (event.type === 'message_stop') {
-              yield {
-                id: requestId,
-                object: 'chat.completion.chunk',
-                created: Math.floor(Date.now() / 1000),
-                model: req.model,
-                choices: [
-                  {
-                    index: 0,
-                    delta: {},
-                    finish_reason: 'stop',
-                  },
-                ],
-              }
-            }
-          } catch {
-            // Skip invalid JSON
-          }
+      if (hasUsage && !emittedStop) {
+        yield {
+          id: requestId,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: req.model,
+          choices: [],
+          usage: {
+            prompt_tokens: inputTokens,
+            completion_tokens: outputTokens,
+            total_tokens: inputTokens + outputTokens,
+          },
         }
       }
     } finally {

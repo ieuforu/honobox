@@ -24,6 +24,7 @@ export class OpenAIProvider implements ModelProviderInterface {
         max_tokens: req.max_tokens,
         stream: false,
       }),
+      redirect: 'error',
       signal: req.signal,
     })
 
@@ -39,8 +40,8 @@ export class OpenAIProvider implements ModelProviderInterface {
     return response.json()
   }
 
-  async *chatCompletionStream(req: ChatCompletionRequest): AsyncGenerator<ChatCompletionChunk> {
-    const response = await fetch(`${this.config.baseUrl}/chat/completions`, {
+  private fetchStream(req: ChatCompletionRequest, includeUsage: boolean): Promise<Response> {
+    return fetch(`${this.config.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -52,12 +53,26 @@ export class OpenAIProvider implements ModelProviderInterface {
         temperature: req.temperature,
         max_tokens: req.max_tokens,
         stream: true,
+        ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
       }),
+      redirect: 'error',
       signal: req.signal,
     })
+  }
+
+  async *chatCompletionStream(req: ChatCompletionRequest): AsyncGenerator<ChatCompletionChunk> {
+    let response = await this.fetchStream(req, true)
+    let firstErrorText: string | undefined
+    if (response.status === 400) {
+      firstErrorText = await response.text()
+      if (/stream_options|include_usage/i.test(firstErrorText)) {
+        response = await this.fetchStream(req, false)
+        firstErrorText = undefined
+      }
+    }
 
     if (!response.ok) {
-      const text = await response.text()
+      const text = firstErrorText ?? (await response.text())
       throw new ProviderRequestError(
         'openai',
         response.status,

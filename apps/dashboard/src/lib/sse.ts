@@ -6,11 +6,16 @@ type EventHandler = (data: any) => void
 
 class SSEClient {
   private abortController: AbortController | null = null
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private handlers = new Map<string, Set<EventHandler>>()
   private connected = false
 
   connect() {
     if (this.connected) return
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     this.connected = true
 
     this.abortController = new AbortController()
@@ -42,7 +47,10 @@ class SSEClient {
     } finally {
       if (!signal.aborted) {
         this.connected = false
-        setTimeout(() => this.connect(), 3000)
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null
+          this.connect()
+        }, 3000)
       }
     }
   }
@@ -72,6 +80,10 @@ class SSEClient {
   }
 
   disconnect() {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     this.abortController?.abort()
     this.abortController = null
     this.connected = false

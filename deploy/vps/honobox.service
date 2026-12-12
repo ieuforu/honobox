@@ -8,6 +8,7 @@ Type=simple
 User=honobox
 Group=honobox
 WorkingDirectory=/srv/honobox/current
+Environment=NODE_ENV=production
 EnvironmentFile=/etc/honobox.env
 ExecStart=/usr/local/bin/node apps/gateway/dist/index.js
 Restart=on-failure

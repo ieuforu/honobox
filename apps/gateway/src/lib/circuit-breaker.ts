@@ -26,6 +26,12 @@ export class CircuitBreaker {
     return true
   }
 
+  releaseProbe(key: string): void {
+    const entry = this.circuits.get(key)
+    if (!entry || this.getState(key) !== 'half-open') return
+    entry.probeInFlight = false
+  }
+
   recordSuccess(key: string): void {
     this.circuits.delete(key)
   }

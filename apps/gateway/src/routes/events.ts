@@ -38,16 +38,26 @@ eventsRoutes.get('/', (c) => {
       }
     })
 
-    // Keep connection alive
-    stream.onAbort(() => {
+    let cleanedUp = false
+    const cleanup = () => {
+      if (cleanedUp) return
+      cleanedUp = true
       unsub1()
       unsub2()
-    })
+    }
 
-    // Send heartbeat every 30 seconds
-    while (true) {
-      await stream.sleep(30000)
-      await stream.writeSSE({ data: '' })
+    // Keep connection alive
+    stream.onAbort(cleanup)
+
+    try {
+      // Send heartbeat every 30 seconds
+      while (!stream.aborted) {
+        await stream.sleep(30000)
+        if (stream.aborted) break
+        await stream.writeSSE({ data: '' })
+      }
+    } finally {
+      cleanup()
     }
   })
 })

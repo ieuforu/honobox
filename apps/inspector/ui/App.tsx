@@ -105,24 +105,55 @@ export default function App() {
   const detail =
     offline && record ? traceAtEvent(record, frame ?? record.events?.length ?? 0) : record
 
+  const configNeedsRetry = useRef(false)
+
+  const refreshConfig = useCallback(async () => {
+    if (offline) return
+    const headers = token ? { Authorization: `Bearer ${token}` } : undefined
+    const configuration = await fetch('/api/config', { headers })
+    if (!configuration.ok)
+      throw new Error(
+        configuration.status === 401
+          ? 'Enter your inspector admin token in Connection.'
+          : 'The inspector is unavailable. Check that the Go server is running.',
+      )
+    configNeedsRetry.current = false
+    setConfig(await configuration.json())
+  }, [token, offline])
+
   const refresh = useCallback(async () => {
     if (offline) return
     const headers = token ? { Authorization: `Bearer ${token}` } : undefined
-    const [list, configuration] = await Promise.all([
-      fetch('/api/traces', { headers }),
-      fetch('/api/config', { headers }),
-    ])
-    if (!list.ok || !configuration.ok)
+    const list = await fetch('/api/traces', { headers })
+    if (!list.ok)
       throw new Error(
         list.status === 401
           ? 'Enter your inspector admin token in Connection.'
           : 'The inspector is unavailable. Check that the Go server is running.',
       )
     setTraces(await list.json())
-    setConfig(await configuration.json())
+    if (configNeedsRetry.current) {
+      await refreshConfig()
+    }
     setConnected(true)
     setConnectionError('')
-  }, [token, offline])
+  }, [token, offline, refreshConfig])
+
+  useEffect(() => {
+    if (offline) return
+    let active = true
+    configNeedsRetry.current = false
+    void refreshConfig().catch((e) => {
+      if (active) {
+        configNeedsRetry.current = true
+        setConnected(false)
+        setConnectionError(String((e as Error).message))
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [refreshConfig, offline])
 
   useEffect(() => {
     if (offline) return
@@ -156,23 +187,34 @@ export default function App() {
       return
     }
     let active = true
+    let timer: ReturnType<typeof setInterval> | null = null
+    const stopPolling = () => {
+      if (timer !== null) {
+        clearInterval(timer)
+        timer = null
+      }
+    }
     const load = async () => {
       try {
         const response = await fetch(`/api/traces/${selected}`, {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         })
         if (!response.ok) return
-        const item = await response.json()
-        if (active) setDetail(item)
+        const item: Trace = await response.json()
+        if (!active) return
+        setDetail(item)
+        if (item.status !== 'running') {
+          stopPolling()
+        }
       } catch {
         /* The connection notice is managed by the list poll. */
       }
     }
+    timer = setInterval(() => void load(), 450)
     void load()
-    const timer = setInterval(() => void load(), 450)
     return () => {
       active = false
-      clearInterval(timer)
+      stopPolling()
     }
   }, [selected, token, offline, recordings])
 
@@ -805,7 +847,7 @@ export default function App() {
                 setOffline(false)
                 setSelected('')
                 setError('')
-                void refresh().catch((e) => setError(e.message))
+                void Promise.all([refresh(), refreshConfig()]).catch((e) => setError(e.message))
               }}
             >
               Save connection <ArrowRight size={14} />

@@ -7,7 +7,7 @@
     "dev": "vite --config vite.config.ts",
     "demo": "vite --config vite.config.ts --mode offline",
     "start": "pnpm build:web && go run ./cmd/honobox",
-    "build:web": "tsc --noEmit && vite build --config vite.config.ts",
+    "build:web": "tsc --noEmit && vite build --config vite.config.ts && node -e \"import('node:fs').then((fs) => fs.writeFileSync('webdist/.keep', '\\n'))\"",
     "build": "pnpm build:web && go build -o ../../bin/honobox ./cmd/honobox",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint ui/",

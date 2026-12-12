@@ -3,6 +3,7 @@ import { Hono } from 'hono'
 import { chatRoutes } from '../chat.js'
 import type { Variables } from '../../types/index.js'
 import { ProviderRequestError } from '../../providers/errors.js'
+import { modelCircuitBreaker } from '../../lib/circuit-breaker.js'
 
 const mocks = vi.hoisted(() => ({
   createProvider: vi.fn(),
@@ -113,6 +114,8 @@ describe('chat routes', () => {
   app.route('/v1/chat', chatRoutes)
 
   beforeEach(() => {
+    modelCircuitBreaker.reset()
+    vi.useRealTimers()
     mocks.createProvider.mockReset()
     mocks.createProvider.mockImplementation(() => successfulProvider())
     mocks.getModelConfig.mockReset()
@@ -139,6 +142,196 @@ describe('chat routes', () => {
     expect(res.status).toBe(200)
     const data = await res.json()
     expect(data.choices).toBeDefined()
+  })
+
+  it('POST /v1/chat/completions should succeed with zero tokens when upstream omits usage', async () => {
+    mocks.createProvider.mockImplementation(() => ({
+      ...successfulProvider(),
+      chatCompletion: vi.fn().mockResolvedValue({
+        id: 'no-usage-id',
+        object: 'chat.completion',
+        created: Date.now(),
+        model: 'test-model',
+        choices: [
+          { index: 0, message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' },
+        ],
+      }),
+    }))
+
+    const res = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'test-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+
+    expect(res.status).toBe(200)
+    expect(mocks.addRequestLog).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        statusCode: 200,
+        promptTokens: 0,
+        completionTokens: 0,
+      }),
+    )
+  })
+
+  it('extracts token usage from streaming completion chunks', async () => {
+    mocks.createProvider.mockImplementation(() => ({
+      ...successfulProvider(),
+      chatCompletionStream: vi.fn().mockImplementation(async function* () {
+        yield {
+          id: 'stream-1',
+          object: 'chat.completion.chunk',
+          created: Date.now(),
+          model: 'test-model',
+          choices: [{ index: 0, delta: { content: 'Hi' }, finish_reason: null }],
+        }
+        yield {
+          id: 'stream-1',
+          object: 'chat.completion.chunk',
+          created: Date.now(),
+          model: 'test-model',
+          choices: [],
+          usage: { prompt_tokens: 18, completion_tokens: 7, total_tokens: 25 },
+        }
+      }),
+    }))
+
+    const res = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'test-model',
+        stream: true,
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+    await res.text()
+
+    expect(mocks.addRequestLog).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        statusCode: 200,
+        promptTokens: 18,
+        completionTokens: 7,
+      }),
+    )
+  })
+
+  it('releases a half-open circuit probe when non-streaming probe aborts or throws non-retryable 400', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+
+    // Trip the circuit breaker (default failureThreshold = 3)
+    modelCircuitBreaker.recordFailure('probe-model')
+    modelCircuitBreaker.recordFailure('probe-model')
+    modelCircuitBreaker.recordFailure('probe-model')
+    expect(modelCircuitBreaker.getState('probe-model')).toBe('open')
+
+    // Advance past 30s cooldown -> half-open
+    vi.advanceTimersByTime(30_001)
+    expect(modelCircuitBreaker.getState('probe-model')).toBe('half-open')
+
+    // First half-open probe aborts (client disconnect)
+    mocks.createProvider.mockImplementationOnce(() => ({
+      ...successfulProvider(),
+      chatCompletion: vi
+        .fn()
+        .mockRejectedValue(new DOMException('client disconnected', 'AbortError')),
+    }))
+
+    await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'probe-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+
+    // Second half-open probe fails with non-retryable 422
+    mocks.createProvider.mockImplementationOnce(() => ({
+      ...successfulProvider(),
+      chatCompletion: vi
+        .fn()
+        .mockRejectedValue(new ProviderRequestError('openai', 422, 'invalid parameter')),
+    }))
+
+    const nonRetryableRes = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'probe-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+    expect(nonRetryableRes.status).toBe(502)
+
+    // Third probe succeeds instead of being permanently wedged at 503
+    mocks.createProvider.mockImplementationOnce(() => successfulProvider())
+
+    const recoveredRes = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'probe-model',
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+    expect(recoveredRes.status).toBe(200)
+    expect(modelCircuitBreaker.getState('probe-model')).toBe('closed')
+  })
+
+  it('releases a half-open circuit probe when a streaming probe aborts', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+
+    modelCircuitBreaker.recordFailure('stream-probe')
+    modelCircuitBreaker.recordFailure('stream-probe')
+    modelCircuitBreaker.recordFailure('stream-probe')
+    vi.advanceTimersByTime(30_001)
+    expect(modelCircuitBreaker.getState('stream-probe')).toBe('half-open')
+
+    mocks.createProvider.mockImplementationOnce(() => ({
+      ...successfulProvider(),
+      chatCompletionStream: vi.fn().mockImplementation(async function* () {
+        yield {
+          id: 'partial',
+          object: 'chat.completion.chunk',
+          created: Date.now(),
+          model: 'stream-probe',
+          choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: null }],
+        }
+        throw new DOMException('client disconnected', 'AbortError')
+      }),
+    }))
+
+    const abortedRes = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'stream-probe',
+        stream: true,
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+    await abortedRes.text()
+
+    mocks.createProvider.mockImplementationOnce(() => successfulProvider())
+    const nextRes = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'stream-probe',
+        stream: true,
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    })
+    const nextBody = await nextRes.text()
+    expect(nextBody).toContain('Hi')
+    expect(nextBody).toContain('[DONE]')
+    expect(modelCircuitBreaker.getState('stream-probe')).toBe('closed')
   })
 
   it('POST /v1/chat/completions should validate request body', async () => {

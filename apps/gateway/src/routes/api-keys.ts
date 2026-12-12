@@ -86,7 +86,15 @@ apiKeyRoutes.post('/:id/toggle', async (c) => {
       .where(eq(apiKeys.id, id))
       .returning()
 
-    return c.json(result[0])
+    const updated = result[0]
+    if (!updated) {
+      return c.json({ error: 'API key not found' }, 404)
+    }
+    const { keyHash: _keyHash, keyPrefix, ...safeKey } = updated
+    return c.json({
+      ...safeKey,
+      key: `${keyPrefix}...`,
+    })
   } catch (err) {
     console.error('Failed to toggle API key:', err)
     return c.json({ error: 'Failed to toggle API key' }, 500)

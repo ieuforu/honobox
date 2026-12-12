@@ -57,7 +57,10 @@ app.route('/api/metrics', metricsRoutes)
 // ============ 全局错误处理 ============
 app.onError((err, c) => {
   pinoLogger.error({ err }, '未捕获异常')
-  return c.json({ error: '服务器内部错误', message: err.message }, 500)
+  return c.json(
+    config.isProd ? { error: '服务器内部错误' } : { error: '服务器内部错误', message: err.message },
+    500,
+  )
 })
 
 app.notFound((c) => {

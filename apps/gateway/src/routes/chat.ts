@@ -220,6 +220,9 @@ chatRoutes.post('/completions', async (c) => {
               throw lastError
             }
 
+            let settledCircuit = false
+            promptTokens = 0
+            completionTokens = 0
             try {
               const provider = createProvider(config)
               const generator = provider.chatCompletionStream({
@@ -235,17 +238,27 @@ chatRoutes.post('/completions', async (c) => {
                 if (abortController.signal.aborted || stream.aborted) {
                   throw new DOMException('Downstream client disconnected', 'AbortError')
                 }
+                if (chunk.usage) {
+                  if (typeof chunk.usage.prompt_tokens === 'number') {
+                    promptTokens = chunk.usage.prompt_tokens
+                  }
+                  if (typeof chunk.usage.completion_tokens === 'number') {
+                    completionTokens = chunk.usage.completion_tokens
+                  }
+                }
                 emittedChunk = true
                 await stream.writeSSE({ data: JSON.stringify(chunk) })
               }
 
               modelCircuitBreaker.recordSuccess(config.id)
+              settledCircuit = true
               completed = true
               break
             } catch (err) {
               lastError = err
               if (isRetryableProviderError(err)) {
                 modelCircuitBreaker.recordFailure(config.id)
+                settledCircuit = true
                 recordUpstreamFailure(config.id, 'retryable')
               }
               if (
@@ -255,6 +268,10 @@ chatRoutes.post('/completions', async (c) => {
                 !isRetryableProviderError(err)
               ) {
                 throw err
+              }
+            } finally {
+              if (!settledCircuit) {
+                modelCircuitBreaker.releaseProbe(config.id)
               }
             }
           }
@@ -298,6 +315,7 @@ chatRoutes.post('/completions', async (c) => {
         throw lastError
       }
 
+      let settledCircuit = false
       try {
         response = await createProvider(config).chatCompletion({
           model: config.id,
@@ -307,20 +325,26 @@ chatRoutes.post('/completions', async (c) => {
           signal: c.req.raw.signal,
         })
         modelCircuitBreaker.recordSuccess(config.id)
+        settledCircuit = true
         break
       } catch (err) {
         lastError = err
         if (isRetryableProviderError(err)) {
           modelCircuitBreaker.recordFailure(config.id)
+          settledCircuit = true
           recordUpstreamFailure(config.id, 'retryable')
         }
         if (isAbortError(err) || !hasFallback || !isRetryableProviderError(err)) throw err
+      } finally {
+        if (!settledCircuit) {
+          modelCircuitBreaker.releaseProbe(config.id)
+        }
       }
     }
     if (!response) throw lastError ?? new Error('No model available')
 
-    promptTokens = response.usage.prompt_tokens
-    completionTokens = response.usage.completion_tokens
+    promptTokens = response.usage?.prompt_tokens ?? 0
+    completionTokens = response.usage?.completion_tokens ?? 0
 
     return c.json(response)
   } catch (err) {
