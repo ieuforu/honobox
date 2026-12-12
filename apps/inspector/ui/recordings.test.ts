@@ -79,8 +79,18 @@ describe('portable recordings', () => {
       'null',
       '{',
       '{"choices":{}}',
-      '{"choices":[{"index":1,"delta":{"content":"ignored"}},{"index":0,"delta":{"content":"visible"}}]}',
-    ].map((data) => ({ kind: 'chunk', ms: 0, data }))
-    expect(assembleOutput(events).text).toBe('visible')
+      '{"choices":[null,{"index":1,"delta":{"content":"ignored"}},{"index":0,"delta":{"content":"visible"}}]}',
+      '{"choices":[{"index":0,"delta":{"content":{"unexpected":true},"tool_calls":[null,{"id":"call_no_idx","function":{"name":"lookup","arguments":"{\\"q\\":"}}]}}]}',
+      '{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\\"shanghai\\"}"}}]}}]}',
+    ].map((data) => ({ kind: 'tool_delta', ms: 0, data }))
+    const assembled = assembleOutput(events)
+    expect(assembled.text).toBe('visible')
+    expect(assembled.tools).toEqual([
+      {
+        id: 'call_no_idx',
+        name: 'lookup',
+        arguments: '{"q":"shanghai"}',
+      },
+    ])
   })
 })

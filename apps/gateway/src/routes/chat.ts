@@ -8,7 +8,7 @@ import { eventBus } from '../lib/event-bus.js'
 import { db } from '../db/index.js'
 import { llmRequests, models } from '../db/schema/index.js'
 import { createProvider } from '../providers/index.js'
-import { isAbortError, isRetryableProviderError } from '../providers/errors.js'
+import { isAbortError, isRetryableProviderError, redactSecrets } from '../providers/errors.js'
 import { rateLimitMiddleware } from '../middlewares/rate-limit.js'
 import type { Variables } from '../types/index.js'
 import { getModelConfig } from './models.js'
@@ -97,6 +97,7 @@ chatRoutes.post('/completions', async (c) => {
   let isFallback = false
   let finalizeInOuterScope = true
   let finalized = false
+  let attemptedSecrets: string[] = []
 
   const finalizeRequest = async () => {
     if (finalized) return
@@ -192,27 +193,48 @@ chatRoutes.post('/completions', async (c) => {
     }
 
     const attempts = await getModelAttempts(modelConfig)
+    attemptedSecrets = attempts.map((item) => item.apiKey)
 
     if (body.stream) {
       // The stream owns request finalization; the outer handler returns as soon
       // as the Response is created, not when the upstream stream finishes.
       finalizeInOuterScope = false
+      const rawSignal = c.req.raw.signal
       return streamSSE(c, async (stream) => {
         const abortController = new AbortController()
+        const onRawAbort = () => {
+          abortController.abort()
+          if (!stream.closed) {
+            stream.abort()
+          }
+        }
         stream.onAbort(() => {
           abortController.abort()
         })
+        if (rawSignal.aborted) {
+          onRawAbort()
+        } else {
+          rawSignal.addEventListener('abort', onRawAbort, { once: true })
+        }
 
         try {
+          if (abortController.signal.aborted || stream.aborted) {
+            throw new DOMException('Downstream client disconnected', 'AbortError')
+          }
+
           let completed = false
           let emittedChunk = false
           let lastError: unknown
 
           for (const [index, config] of attempts.entries()) {
+            if (abortController.signal.aborted || stream.aborted) {
+              throw new DOMException('Downstream client disconnected', 'AbortError')
+            }
             const hasFallback = index < attempts.length - 1
             servedModel = config.id
             isFallback = index > 0
-            if (!modelCircuitBreaker.canAttempt(config.id)) {
+            const attempt = modelCircuitBreaker.beginAttempt(config.id)
+            if (!attempt.allowed) {
               lastError = new CircuitOpenError(config.id)
               if (hasFallback && !emittedChunk) {
                 continue
@@ -250,14 +272,14 @@ chatRoutes.post('/completions', async (c) => {
                 await stream.writeSSE({ data: JSON.stringify(chunk) })
               }
 
-              modelCircuitBreaker.recordSuccess(config.id)
+              modelCircuitBreaker.recordSuccess(config.id, attempt)
               settledCircuit = true
               completed = true
               break
             } catch (err) {
               lastError = err
               if (isRetryableProviderError(err)) {
-                modelCircuitBreaker.recordFailure(config.id)
+                modelCircuitBreaker.recordFailure(config.id, attempt)
                 settledCircuit = true
                 recordUpstreamFailure(config.id, 'retryable')
               }
@@ -271,7 +293,7 @@ chatRoutes.post('/completions', async (c) => {
               }
             } finally {
               if (!settledCircuit) {
-                modelCircuitBreaker.releaseProbe(config.id)
+                modelCircuitBreaker.releaseProbe(config.id, attempt)
               }
             }
           }
@@ -279,14 +301,15 @@ chatRoutes.post('/completions', async (c) => {
           if (!completed) throw lastError ?? new Error('No model available')
           if (!stream.aborted) await stream.writeSSE({ data: '[DONE]' })
         } catch (err) {
-          const aborted = abortController.signal.aborted || isAbortError(err)
+          const aborted = abortController.signal.aborted || stream.aborted || isAbortError(err)
           statusCode = aborted ? 499 : err instanceof CircuitOpenError ? 503 : 502
-          errorMsg = aborted
+          const rawMsg = aborted
             ? 'Downstream client disconnected'
             : err instanceof Error
               ? err.message
               : String(err)
-          if (!stream.aborted) {
+          errorMsg = redactSecrets(rawMsg, attemptedSecrets)
+          if (!stream.aborted && !rawSignal.aborted) {
             await stream.writeSSE({
               data: JSON.stringify({
                 error: { message: errorMsg, type: 'server_error' },
@@ -294,6 +317,7 @@ chatRoutes.post('/completions', async (c) => {
             })
           }
         } finally {
+          rawSignal.removeEventListener('abort', onRawAbort)
           await finalizeRequest()
         }
       })
@@ -304,10 +328,14 @@ chatRoutes.post('/completions', async (c) => {
     let response
     let lastError: unknown
     for (const [index, config] of attempts.entries()) {
+      if (c.req.raw.signal.aborted) {
+        throw new DOMException('Downstream client disconnected', 'AbortError')
+      }
       const hasFallback = index < attempts.length - 1
       servedModel = config.id
       isFallback = index > 0
-      if (!modelCircuitBreaker.canAttempt(config.id)) {
+      const attempt = modelCircuitBreaker.beginAttempt(config.id)
+      if (!attempt.allowed) {
         lastError = new CircuitOpenError(config.id)
         if (hasFallback) {
           continue
@@ -324,20 +352,20 @@ chatRoutes.post('/completions', async (c) => {
           max_tokens: body.max_tokens,
           signal: c.req.raw.signal,
         })
-        modelCircuitBreaker.recordSuccess(config.id)
+        modelCircuitBreaker.recordSuccess(config.id, attempt)
         settledCircuit = true
         break
       } catch (err) {
         lastError = err
         if (isRetryableProviderError(err)) {
-          modelCircuitBreaker.recordFailure(config.id)
+          modelCircuitBreaker.recordFailure(config.id, attempt)
           settledCircuit = true
           recordUpstreamFailure(config.id, 'retryable')
         }
         if (isAbortError(err) || !hasFallback || !isRetryableProviderError(err)) throw err
       } finally {
         if (!settledCircuit) {
-          modelCircuitBreaker.releaseProbe(config.id)
+          modelCircuitBreaker.releaseProbe(config.id, attempt)
         }
       }
     }
@@ -349,7 +377,8 @@ chatRoutes.post('/completions', async (c) => {
     return c.json(response)
   } catch (err) {
     statusCode = isAbortError(err) ? 499 : err instanceof CircuitOpenError ? 503 : 502
-    errorMsg = err instanceof Error ? err.message : String(err)
+    const rawMsg = err instanceof Error ? err.message : String(err)
+    errorMsg = redactSecrets(rawMsg, attemptedSecrets)
 
     return c.json(
       {

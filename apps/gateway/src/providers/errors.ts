@@ -26,3 +26,13 @@ export function isRetryableProviderError(error: unknown): boolean {
   // fetch reports connection failures as TypeError in Node and browsers.
   return error instanceof TypeError
 }
+
+export function redactSecrets(message: string, secrets: readonly (string | undefined)[]): string {
+  let sanitized = message
+  for (const secret of secrets) {
+    if (secret) {
+      sanitized = sanitized.replaceAll(secret, '[redacted]')
+    }
+  }
+  return sanitized
+}
